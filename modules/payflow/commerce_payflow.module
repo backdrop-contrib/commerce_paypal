@@ -677,6 +677,37 @@ function commerce_payflow_link_redirect_form_back($order, $payment_method) {
 }
 
 /**
+ * Loads payment transactions matching a Payflow transaction ID.
+ *
+ * @param $order
+ *   The order the Payflow transaction is expected to belong to.
+ * @param $pnref
+ *   The Payflow transaction ID (PNREF) to look for.
+ *
+ * @return
+ *   An array of payment transaction objects referencing the given transaction
+ *   ID, keyed by transaction ID.
+ */
+function commerce_payflow_link_load_transactions_by_pnref($order, $pnref) {
+  if (empty($pnref)) {
+    return array();
+  }
+
+  $transactions = commerce_payment_transaction_load_multiple(array(), array('remote_id' => $pnref));
+
+  // When Express Checkout is enabled the remote ID is replaced by the PayPal
+  // transaction ID, so also check the PNREF stored in the data array of this
+  // order's transactions.
+  foreach (commerce_payment_transaction_load_multiple(array(), array('order_id' => $order->order_id)) as $transaction_id => $transaction) {
+    if (!empty($transaction->data['commerce_payflow']['pnref']) && $transaction->data['commerce_payflow']['pnref'] === $pnref) {
+      $transactions[$transaction_id] = $transaction;
+    }
+  }
+
+  return $transactions;
+}
+
+/**
  * Payment method callback: redirect form return validation.
  */
 function commerce_payflow_link_redirect_form_validate($order, $payment_method) {
@@ -691,6 +722,60 @@ function commerce_payflow_link_redirect_form_validate($order, $payment_method) {
     watchdog('commerce_payflow', 'Customer returned from Payflow with a non-matching redirect key.', array(), WATCHDOG_WARNING);
     return FALSE;
   }
+
+  // The data posted back by the customer's browser cannot be trusted, so it is
+  // only used to identify the transaction; the values used to record the
+  // payment are loaded from Payflow further below. Exit now if we are missing
+  // the transaction ID required to perform that lookup.
+  $pnref = !empty($_POST['PNREF']) ? $_POST['PNREF'] : NULL;
+
+  if (empty($pnref)) {
+    watchdog('commerce_payflow', 'Customer returned from Payflow for order @order_id without a transaction ID.', array('@order_id' => $order->order_id), WATCHDOG_WARNING);
+    return FALSE;
+  }
+
+  // Exit if the secure token we requested for this order is not present in or
+  // does not match the token in the response.
+  $token = isset($order->data['commerce_payflow']['token']) ? $order->data['commerce_payflow']['token'] : NULL;
+  $secure_token = isset($_POST['SECURETOKEN']) ? $_POST['SECURETOKEN'] : NULL;
+
+  if ($token === NULL || $token !== $secure_token) {
+    watchdog('commerce_payflow', 'Customer returned from Payflow with a non-matching secure token for order @order_id.', array('@order_id' => $order->order_id), WATCHDOG_WARNING);
+    return FALSE;
+  }
+
+  // A Payflow transaction may only pay for a single order. If this transaction
+  // ID has already been recorded against a different order, the return has been
+  // replayed, so refuse to process it.
+  foreach (commerce_payflow_link_load_transactions_by_pnref($order, $pnref) as $existing_transaction) {
+    if ($existing_transaction->order_id != $order->order_id) {
+      watchdog('commerce_payflow', 'Customer returned from Payflow for order @order_id with transaction ID @pnref, which is already associated with order @existing_order_id.', array('@order_id' => $order->order_id, '@pnref' => $pnref, '@existing_order_id' => $existing_transaction->order_id), WATCHDOG_WARNING);
+      return FALSE;
+    }
+  }
+
+  // Load the current transaction from Payflow so that this function and the
+  // submit handler evaluate the values reported by PayPal instead of the values
+  // posted by the customer's browser.
+  $nvp = array(
+    'TRXTYPE' => 'I',
+    'ORIGID' => $pnref,
+    'VERBOSITY' => 'HIGH',
+  );
+
+  $response = commerce_payflow_api_request($payment_method, 'pro', $nvp, $order, 15);
+
+  // Without a usable inquiry response we have no way to tell whether the order
+  // was actually paid for, so treat it as a failed validation.
+  if (empty($response) || !isset($response['RESULT'])) {
+    watchdog('commerce_payflow', 'Unable to verify transaction @pnref with Payflow for order @order_id.', array('@pnref' => $pnref, '@order_id' => $order->order_id), WATCHDOG_ERROR);
+    return FALSE;
+  }
+
+  // Replace the posted data with the verified transaction. The inquiry response
+  // reports its own transaction ID, so restore the one we validated above.
+  $_POST = $response;
+  $_POST['PNREF'] = $pnref;
 
   // This may be an unnecessary step, but if for some reason the user does end
   // up returning at the success URL with a Failed payment, go back.
@@ -726,6 +811,15 @@ function commerce_payflow_link_redirect_form_validate($order, $payment_method) {
  * Payment method callback: redirect form return submission.
  */
 function commerce_payflow_link_redirect_form_submit($order, $payment_method) {
+  // This is a return path, not a notification endpoint, so a given Payflow
+  // transaction should only ever be recorded once. If a payment transaction
+  // already exists for this transaction ID, there is nothing more to do.
+  $pnref = isset($_POST['PNREF']) ? $_POST['PNREF'] : NULL;
+
+  if (empty($pnref) || commerce_payflow_link_load_transactions_by_pnref($order, $pnref)) {
+    return;
+  }
+
   $order_wrapper = entity_metadata_wrapper('commerce_order', $order);
   $order_total = $order_wrapper->commerce_order_total->value();
 
@@ -794,7 +888,7 @@ function commerce_payflow_link_redirect_form_submit($order, $payment_method) {
   }
 
   // Store the tender type in the transaction's data array.
-  $transaction->data['commerce_payflow']['tender'] = $_POST['TENDER'];
+  $transaction->data['commerce_payflow']['tender'] = isset($_POST['TENDER']) ? $_POST['TENDER'] : '';
 
   // Add the CC info if present.
   if (!empty($_POST['ACCT']) && !empty($_POST['EXPDATE'])) {
@@ -846,7 +940,7 @@ function commerce_payflow_link_redirect_form_submit($order, $payment_method) {
 
   // If this was a PayPal payment, store whether or not it came with a billing
   // agreement for use in reference transactions.
-  if ($_POST['TENDER'] == 'P') {
+  if (!empty($_POST['TENDER']) && $_POST['TENDER'] == 'P') {
     $message[] = t('Payment initiated from a PayPal account.');
 
     // Add the PayPal fees if given.
@@ -1227,11 +1321,13 @@ function commerce_payflow_link_itemize_order($order, $currency_code) {
  *   The set of name-value pairs describing the transaction to submit.
  * @param $order
  *   The order the payment request is being made for.
+ * @param $timeout
+ *   The number of seconds to wait for a response.
  *
  * @return
  *   The response array from PayPal if successful or FALSE on error.
  */
-function commerce_payflow_api_request($payment_method, $api, $nvp = array(), $order = NULL) {
+function commerce_payflow_api_request($payment_method, $api, $nvp = array(), $order = NULL, $timeout = 45) {
   $mode = $payment_method['settings']['mode'];
 
   // Get the API endpoint URL for the payment method's transaction mode.
@@ -1292,7 +1388,7 @@ function commerce_payflow_api_request($payment_method, $api, $nvp = array(), $or
   curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
   curl_setopt($ch, CURLOPT_NOPROGRESS, 1);
   curl_setopt($ch, CURLOPT_FOLLOWLOCATION, 0);
-  curl_setopt($ch, CURLOPT_TIMEOUT, 45);
+  curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
   curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 1);
 
   // Commerce PayPal requires SSL peer verification, which may prevent out of
