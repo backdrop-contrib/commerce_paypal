@@ -1,0 +1,173 @@
+<?php
+/**
+ * @file
+ * Tests the validation of customer returns from Payflow Link.
+ */
+
+require_once BACKDROP_ROOT . '/' . backdrop_get_path('module', 'commerce') . '/tests/commerce_base.test';
+
+/**
+ * Tests that the Payflow Link return handler does not trust the posted data.
+ *
+ * The return route is reachable by the customer, so the data posted back to it
+ * may be forged. The handler only uses it to identify the transaction; the
+ * values it records are fetched from PayPal with an Inquiry request.
+ *
+ * Every case here is rejected or short circuited before that request is made,
+ * so none of these tests contact PayPal. Behavior that depends on the Inquiry
+ * response needs a Payflow account and is not covered.
+ *
+ * Ported from the Drupal 7 fix for SA-CONTRIB-2026-095 by Tag1 (D7ES).
+ */
+class CommercePayflowReturnValidationTestCase extends CommerceBaseTestCase {
+
+  /**
+   * The Payflow Link payment method definition passed to the callbacks.
+   */
+  protected $paymentMethod;
+
+  /**
+   * The value of $_POST before a test replaced it.
+   */
+  protected $originalPost;
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function setUp() {
+    parent::setUp(parent::setUpHelper('all', array('commerce_paypal', 'commerce_payflow')));
+
+    $this->originalPost = $_POST;
+
+    // The checkout pane hands the callbacks the payment method definition, so
+    // build the same structure. No request is made, so no credentials are set.
+    $this->paymentMethod = commerce_payment_method_load('payflow_link');
+    $this->paymentMethod['settings'] = commerce_payflow_link_default_settings();
+    $this->paymentMethod['instance_id'] = 'payflow_link|commerce_payment_payflow_link';
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function tearDown() {
+    $_POST = $this->originalPost;
+    parent::tearDown();
+  }
+
+  /**
+   * Creates an order on the payment step, optionally with a secure token.
+   */
+  protected function createPayflowOrder($token = NULL) {
+    $order = commerce_order_new(1, 'checkout_payment');
+    if (isset($token)) {
+      $order->data['commerce_payflow']['token'] = $token;
+      $order->data['commerce_payflow']['tokenid'] = backdrop_hash_base64($token);
+    }
+    commerce_order_save($order);
+    return $order;
+  }
+
+  /**
+   * Records a payment transaction against an order.
+   *
+   * The PNREF defaults to the remote ID, as for a plain Payflow Link payment.
+   */
+  protected function recordTransaction($order, $remote_id, $pnref = NULL) {
+    $transaction = commerce_payment_transaction_new('payflow_link', $order->order_id);
+    $transaction->instance_id = $this->paymentMethod['instance_id'];
+    $transaction->amount = 1000;
+    $transaction->currency_code = 'USD';
+    $transaction->status = COMMERCE_PAYMENT_STATUS_SUCCESS;
+    $transaction->remote_id = $remote_id;
+    $transaction->remote_status = 'S';
+    $transaction->data['commerce_payflow']['pnref'] = isset($pnref) ? $pnref : $remote_id;
+    commerce_payment_transaction_save($transaction);
+    return $transaction;
+  }
+
+  /**
+   * Returns the number of payment transactions recorded against an order.
+   */
+  protected function countTransactions($order) {
+    return count(commerce_payment_transaction_load_multiple(array(), array('order_id' => $order->order_id), TRUE));
+  }
+
+  /**
+   * Runs the return validation with the given posted data.
+   */
+  protected function validateReturn($order, array $post) {
+    $_POST = $post + array('RESULT' => '0', 'AMT' => '10.00');
+    return commerce_payflow_link_redirect_form_validate($order, $this->paymentMethod);
+  }
+
+  /**
+   * Runs the return submit handler with the given posted data.
+   */
+  protected function submitReturn($order, array $post) {
+    $_POST = $post + array(
+      'SECURETOKEN' => 'TOKEN-1',
+      'RESULT' => '0',
+      'AMT' => '10.00',
+      'TENDER' => 'C',
+      'TRXTYPE' => 'S',
+      'CURRENCY' => 'USD',
+    );
+    commerce_payflow_link_redirect_form_submit($order, $this->paymentMethod);
+  }
+
+  /**
+   * Tests that returns which can't be tied to the order are rejected.
+   */
+  public function testValidateRejectsUnidentifiedReturns() {
+    $order = $this->createPayflowOrder('TOKEN-1');
+
+    $result = $this->validateReturn($order, array('SECURETOKEN' => 'TOKEN-1'));
+    $this->assertIdentical($result, FALSE, 'A return without a transaction ID is rejected.');
+
+    $result = $this->validateReturn($order, array('PNREF' => 'PNREF-1'));
+    $this->assertIdentical($result, FALSE, 'A return without a secure token is rejected.');
+
+    $result = $this->validateReturn($order, array('PNREF' => 'PNREF-1', 'SECURETOKEN' => 'TOKEN-2'));
+    $this->assertIdentical($result, FALSE, 'A return with another secure token is rejected.');
+
+    // Two missing tokens must not count as a match.
+    $result = $this->validateReturn($this->createPayflowOrder(), array('PNREF' => 'PNREF-1'));
+    $this->assertIdentical($result, FALSE, 'A return for an order that was never issued a secure token is rejected.');
+  }
+
+  /**
+   * Tests that a transaction already used by another order is rejected.
+   */
+  public function testValidateRejectsTransactionOfAnotherOrder() {
+    $this->recordTransaction($this->createPayflowOrder('TOKEN-1'), 'PNREF-1');
+    $target_order = $this->createPayflowOrder('TOKEN-2');
+
+    // The token is genuine for this order; only the transaction is replayed.
+    $result = $this->validateReturn($target_order, array('PNREF' => 'PNREF-1', 'SECURETOKEN' => 'TOKEN-2'));
+    $this->assertIdentical($result, FALSE, 'A return replaying the transaction ID of another order is rejected.');
+    $this->assertEqual($this->countTransactions($target_order), 0, 'No transaction is recorded against the targeted order.');
+  }
+
+  /**
+   * Tests that a transaction is recorded once, and never without an ID.
+   */
+  public function testSubmitRecordsOnce() {
+    $order = $this->createPayflowOrder('TOKEN-1');
+
+    $this->submitReturn($order, array());
+    $this->assertEqual($this->countTransactions($order), 0, 'A return without a transaction ID does not record a payment.');
+
+    $this->submitReturn($order, array('PNREF' => 'PNREF-1'));
+    $this->assertEqual($this->countTransactions($order), 1, 'A new transaction is recorded.');
+
+    $this->submitReturn($order, array('PNREF' => 'PNREF-1'));
+    $this->assertEqual($this->countTransactions($order), 1, 'The same transaction is not recorded twice.');
+
+    // With an Express Checkout instance the remote ID is the PayPal reference,
+    // and the PNREF is only in the data array.
+    $this->recordTransaction($order, 'PPREF-2', 'PNREF-2');
+    $this->submitReturn($order, array('PNREF' => 'PNREF-2', 'TENDER' => 'P'));
+    $this->assertEqual($this->countTransactions($order), 2, 'A transaction whose remote ID was replaced is recognized as already recorded.');
+  }
+
+}

@@ -1,0 +1,5 @@
+[CommercePayflowReturnValidationTestCase]
+name = Payflow Link return validation
+description = Tests that the Payflow Link return handler rejects payloads it cannot tie to the order and never records the same transaction twice.
+group = Commerce PayPal
+file = commerce_payflow_return_validation.test
